@@ -1,13 +1,17 @@
 use crate::auth::AuthService;
 use crate::auth::openai_oauth::extract_account_id_from_jwt;
 use crate::multimodal;
+use crate::providers::traits::{
+    ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
+    Provider, ProviderCapabilities, TokenUsage, ToolCall as ProviderToolCall, ToolsPayload,
+};
 use crate::providers::ProviderRuntimeOptions;
-use crate::providers::traits::{ChatMessage, Provider, ProviderCapabilities};
+use crate::tools::ToolSpec;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 
 const DEFAULT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
@@ -15,6 +19,7 @@ const CODEX_RESPONSES_URL_ENV: &str = "ZEROCLAW_CODEX_RESPONSES_URL";
 const CODEX_BASE_URL_ENV: &str = "ZEROCLAW_CODEX_BASE_URL";
 const DEFAULT_CODEX_INSTRUCTIONS: &str =
     "You are ZeroClaw, a concise and helpful coding assistant.";
+const DEFAULT_CODEX_REASONING_EFFORT: &str = "low";
 
 pub struct OpenAiCodexProvider {
     auth: AuthService,
@@ -210,6 +215,22 @@ fn normalize_model_id(model: &str) -> &str {
     model.rsplit('/').next().unwrap_or(model)
 }
 
+fn convert_native_tools(tools: Option<&[ToolSpec]>) -> Option<Vec<Value>> {
+    tools.map(|items| {
+        items
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                })
+            })
+            .collect()
+    })
+}
+
 fn build_responses_input(messages: &[ChatMessage]) -> (String, Vec<ResponsesInput>) {
     let mut system_parts: Vec<&str> = Vec::new();
     let mut input: Vec<ResponsesInput> = Vec::new();
@@ -277,6 +298,150 @@ fn build_responses_input(messages: &[ChatMessage]) -> (String, Vec<ResponsesInpu
     (instructions, input)
 }
 
+fn decode_reasoning_history_items(raw: &str) -> Vec<Value> {
+    let parsed = match serde_json::from_str::<Value>(raw) {
+        Ok(value) => value,
+        Err(_) => return Vec::new(),
+    };
+
+    let items = if let Some(array) = parsed.as_array() {
+        array.clone()
+    } else {
+        vec![parsed]
+    };
+
+    items
+        .into_iter()
+        .filter(|item| {
+            item.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind == "reasoning" || kind.starts_with("reasoning."))
+        })
+        .collect()
+}
+
+fn build_native_responses_input(messages: &[ChatMessage]) -> anyhow::Result<(String, Vec<Value>)> {
+    let mut system_parts: Vec<&str> = Vec::new();
+    let mut input: Vec<Value> = Vec::new();
+
+    for msg in messages {
+        match msg.role.as_str() {
+            "system" => system_parts.push(&msg.content),
+            "user" => {
+                let (cleaned_text, image_refs) = multimodal::parse_image_markers(&msg.content);
+                let mut content_items = Vec::new();
+
+                if !cleaned_text.trim().is_empty() {
+                    content_items.push(json!({
+                        "type": "input_text",
+                        "text": cleaned_text,
+                    }));
+                }
+
+                for image_ref in image_refs {
+                    content_items.push(json!({
+                        "type": "input_image",
+                        "image_url": image_ref,
+                    }));
+                }
+
+                if content_items.is_empty() {
+                    content_items.push(json!({
+                        "type": "input_text",
+                        "text": "",
+                    }));
+                }
+
+                input.push(json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": content_items,
+                }));
+            }
+            "assistant" => {
+                if let Ok(value) = serde_json::from_str::<Value>(&msg.content) {
+                    if let Some(text) = value.get("content").and_then(Value::as_str) {
+                        if !text.trim().is_empty() {
+                            input.push(json!({
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{
+                                    "type": "output_text",
+                                    "text": text,
+                                }],
+                            }));
+                        }
+                    }
+
+                    if let Some(reasoning_content) =
+                        value.get("reasoning_content").and_then(Value::as_str)
+                    {
+                        input.extend(decode_reasoning_history_items(reasoning_content));
+                    }
+
+                    if let Some(tool_calls) = value.get("tool_calls").and_then(Value::as_array) {
+                        for call in tool_calls {
+                            let Some(call_id) = call.get("id").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let Some(name) = call.get("name").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let arguments = call
+                                .get("arguments")
+                                .and_then(Value::as_str)
+                                .unwrap_or("{}");
+                            input.push(json!({
+                                "type": "function_call",
+                                "call_id": call_id,
+                                "name": name,
+                                "arguments": arguments,
+                            }));
+                        }
+                    }
+                } else if !msg.content.trim().is_empty() {
+                    input.push(json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{
+                            "type": "output_text",
+                            "text": msg.content,
+                        }],
+                    }));
+                }
+            }
+            "tool" => {
+                let value = serde_json::from_str::<Value>(&msg.content).map_err(|err| {
+                    anyhow::anyhow!("Invalid OpenAI Codex tool history payload: {err}")
+                })?;
+                let tool_call_id = value
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "OpenAI Codex tool history payload is missing tool_call_id"
+                        )
+                    })?;
+                let content = value.get("content").and_then(Value::as_str).unwrap_or_default();
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": tool_call_id,
+                    "output": content,
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    let instructions = if system_parts.is_empty() {
+        DEFAULT_CODEX_INSTRUCTIONS.to_string()
+    } else {
+        system_parts.join("\n\n")
+    };
+
+    Ok((instructions, input))
+}
+
 fn clamp_reasoning_effort(model: &str, effort: &str) -> String {
     let id = normalize_model_id(model);
     // gpt-5-codex currently supports only low|medium|high.
@@ -311,7 +476,7 @@ fn resolve_reasoning_effort(model_id: &str, configured: Option<&str>) -> String 
         .map(ToString::to_string)
         .or_else(|| std::env::var("ZEROCLAW_CODEX_REASONING_EFFORT").ok())
         .and_then(|value| first_nonempty(Some(&value)))
-        .unwrap_or_else(|| "xhigh".to_string())
+        .unwrap_or_else(|| DEFAULT_CODEX_REASONING_EFFORT.to_string())
         .to_ascii_lowercase();
     clamp_reasoning_effort(model_id, &raw)
 }
@@ -350,6 +515,77 @@ fn extract_responses_text(response: &ResponsesResponse) -> Option<String> {
     }
 
     None
+}
+
+fn extract_responses_usage(response: &Value) -> Option<TokenUsage> {
+    let usage = response.get("usage")?;
+    Some(TokenUsage {
+        input_tokens: usage.get("input_tokens").and_then(Value::as_u64),
+        output_tokens: usage.get("output_tokens").and_then(Value::as_u64),
+        cached_input_tokens: usage
+            .get("input_tokens_details")
+            .and_then(|details| details.get("cached_tokens"))
+            .and_then(Value::as_u64),
+    })
+}
+
+fn extract_responses_reasoning_content(response: &Value) -> Option<String> {
+    let items = response
+        .get("output")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|item| {
+            item.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind == "reasoning" || kind.starts_with("reasoning."))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+
+    if items.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&items).ok()
+    }
+}
+
+fn parse_responses_chat_response(response: Value) -> ProviderChatResponse {
+    let parsed = serde_json::from_value::<ResponsesResponse>(response.clone()).ok();
+    let text = parsed.as_ref().and_then(extract_responses_text);
+
+    let tool_calls = response
+        .get("output")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+        .filter_map(|item| {
+            let name = item.get("name").and_then(Value::as_str)?;
+            let arguments = item
+                .get("arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            let id = item
+                .get("call_id")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("id").and_then(Value::as_str))
+                .map(ToString::to_string)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+            Some(ProviderToolCall {
+                id,
+                name: name.to_string(),
+                arguments: arguments.to_string(),
+            })
+        })
+        .collect::<Vec<_>>();
+
+    ProviderChatResponse {
+        text,
+        tool_calls,
+        usage: extract_responses_usage(&response),
+        reasoning_content: extract_responses_reasoning_content(&response),
+    }
 }
 
 fn extract_stream_event_text(event: &Value, saw_delta: bool) -> Option<String> {
@@ -593,12 +829,14 @@ async fn decode_responses_body(response: reqwest::Response) -> anyhow::Result<St
 }
 
 impl OpenAiCodexProvider {
-    async fn send_responses_request(
+    async fn resolve_auth_headers(
         &self,
-        input: Vec<ResponsesInput>,
-        instructions: String,
-        model: &str,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<(
+        bool,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> {
         let use_gateway_api_key_auth = self.custom_endpoint && self.gateway_api_key.is_some();
         let profile = match self
             .auth
@@ -654,6 +892,24 @@ impl OpenAiCodexProvider {
                 )
             })?)
         };
+
+        let bearer_token = if use_gateway_api_key_auth {
+            self.gateway_api_key.clone()
+        } else {
+            access_token.clone()
+        };
+
+        Ok((use_gateway_api_key_auth, bearer_token, access_token, account_id))
+    }
+
+    async fn send_responses_request(
+        &self,
+        input: Vec<ResponsesInput>,
+        instructions: String,
+        model: &str,
+    ) -> anyhow::Result<String> {
+        let (use_gateway_api_key_auth, bearer_token, access_token, account_id) =
+            self.resolve_auth_headers().await?;
         let normalized_model = normalize_model_id(model);
 
         let request = ResponsesRequest {
@@ -677,16 +933,13 @@ impl OpenAiCodexProvider {
             parallel_tool_calls: true,
         };
 
-        let bearer_token = if use_gateway_api_key_auth {
-            self.gateway_api_key.as_deref().unwrap_or_default()
-        } else {
-            access_token.as_deref().unwrap_or_default()
-        };
-
         let mut request_builder = self
             .client
             .post(&self.responses_url)
-            .header("Authorization", format!("Bearer {bearer_token}"))
+            .header(
+                "Authorization",
+                format!("Bearer {}", bearer_token.as_deref().unwrap_or_default()),
+            )
             .header("OpenAI-Beta", "responses=experimental")
             .header("originator", "pi")
             .header("accept", "text/event-stream")
@@ -713,15 +966,92 @@ impl OpenAiCodexProvider {
 
         decode_responses_body(response).await
     }
+
+    async fn send_native_responses_request(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[ToolSpec]>,
+        model: &str,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        let (use_gateway_api_key_auth, bearer_token, access_token, account_id) =
+            self.resolve_auth_headers().await?;
+        let normalized_model = normalize_model_id(model);
+        let (instructions, input) = build_native_responses_input(messages)?;
+
+        let request = json!({
+            "model": normalized_model,
+            "input": input,
+            "instructions": instructions,
+            "store": false,
+            "stream": false,
+            "text": {
+                "verbosity": "medium",
+            },
+            "reasoning": {
+                "effort": resolve_reasoning_effort(
+                    normalized_model,
+                    self.reasoning_effort.as_deref(),
+                ),
+                "summary": "auto",
+            },
+            "include": ["reasoning.encrypted_content"],
+            "tool_choice": if tools.is_some_and(|items| !items.is_empty()) {
+                Value::String("auto".to_string())
+            } else {
+                Value::String("none".to_string())
+            },
+            "parallel_tool_calls": true,
+            "tools": convert_native_tools(tools),
+        });
+
+        let mut request_builder = self
+            .client
+            .post(&self.responses_url)
+            .header(
+                "Authorization",
+                format!("Bearer {}", bearer_token.as_deref().unwrap_or_default()),
+            )
+            .header("OpenAI-Beta", "responses=experimental")
+            .header("originator", "pi")
+            .header("Content-Type", "application/json");
+
+        if let Some(account_id) = account_id.as_deref() {
+            request_builder = request_builder.header("chatgpt-account-id", account_id);
+        }
+
+        if use_gateway_api_key_auth {
+            if let Some(access_token) = access_token.as_deref() {
+                request_builder = request_builder.header("x-openai-access-token", access_token);
+            }
+            if let Some(account_id) = account_id.as_deref() {
+                request_builder = request_builder.header("x-openai-account-id", account_id);
+            }
+        }
+
+        let response = request_builder.json(&request).send().await?;
+
+        if !response.status().is_success() {
+            return Err(super::api_error("OpenAI Codex", response).await);
+        }
+
+        let body = response.json::<Value>().await?;
+        Ok(parse_responses_chat_response(body))
+    }
 }
 
 #[async_trait]
 impl Provider for OpenAiCodexProvider {
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
-            native_tool_calling: false,
+            native_tool_calling: true,
             vision: true,
             prompt_caching: false,
+        }
+    }
+
+    fn convert_tools(&self, tools: &[ToolSpec]) -> ToolsPayload {
+        ToolsPayload::OpenAI {
+            tools: convert_native_tools(Some(tools)).unwrap_or_default(),
         }
     }
 
@@ -760,6 +1090,19 @@ impl Provider for OpenAiCodexProvider {
 
         let (instructions, input) = build_responses_input(&prepared.messages);
         self.send_responses_request(input, instructions, model)
+            .await
+    }
+
+    async fn chat(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        _temperature: f64,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        let config = crate::config::MultimodalConfig::default();
+        let prepared =
+            crate::multimodal::prepare_messages_for_provider(request.messages, &config).await?;
+        self.send_native_responses_request(&prepared.messages, request.tools, model)
             .await
     }
 }
@@ -992,6 +1335,130 @@ mod tests {
     }
 
     #[test]
+    fn resolve_reasoning_effort_defaults_to_low_for_codex_models() {
+        let _lock = env_lock();
+        let _guard = EnvGuard::set("ZEROCLAW_CODEX_REASONING_EFFORT", None);
+        assert_eq!(
+            resolve_reasoning_effort("gpt-5.4", None),
+            "low".to_string()
+        );
+        assert_eq!(
+            resolve_reasoning_effort("gpt-5.3-codex", None),
+            "low".to_string()
+        );
+    }
+
+    #[test]
+    fn resolve_reasoning_effort_keeps_model_specific_clamps_on_default() {
+        let _lock = env_lock();
+        let _guard = EnvGuard::set("ZEROCLAW_CODEX_REASONING_EFFORT", None);
+        assert_eq!(
+            resolve_reasoning_effort("gpt-5.1-codex-mini", None),
+            "medium".to_string()
+        );
+    }
+
+    #[test]
+    fn build_native_responses_input_emits_function_call_output_for_tool_history() {
+        let messages = vec![
+            ChatMessage::system("Be concise"),
+            ChatMessage::user("Check the repo"),
+            ChatMessage::assistant(
+                serde_json::json!({
+                    "content": "I will inspect files",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "name": "file_read",
+                        "arguments": "{\"path\":\"README.md\"}",
+                    }],
+                })
+                .to_string(),
+            ),
+            ChatMessage::tool(
+                serde_json::json!({
+                    "tool_call_id": "call_1",
+                    "content": "# README",
+                })
+                .to_string(),
+            ),
+        ];
+
+        let (instructions, input) = build_native_responses_input(&messages).unwrap();
+        assert_eq!(instructions, "Be concise".to_string());
+        assert_eq!(input.len(), 4);
+        assert_eq!(input[2]["type"], "function_call");
+        assert_eq!(input[2]["call_id"], "call_1");
+        assert_eq!(input[3]["type"], "function_call_output");
+        assert_eq!(input[3]["call_id"], "call_1");
+        assert_eq!(input[3]["output"], "# README");
+    }
+
+    #[test]
+    fn parse_responses_chat_response_extracts_native_tool_calls_and_usage() {
+        let response = serde_json::json!({
+            "output": [
+                {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_1",
+                    "name": "shell",
+                    "arguments": "{\"command\":\"pwd\"}"
+                }
+            ],
+            "usage": {
+                "input_tokens": 11,
+                "output_tokens": 7,
+                "input_tokens_details": {
+                    "cached_tokens": 3
+                }
+            }
+        });
+
+        let parsed = parse_responses_chat_response(response);
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].id, "call_1".to_string());
+        assert_eq!(parsed.tool_calls[0].name, "shell".to_string());
+        assert_eq!(
+            parsed.tool_calls[0].arguments,
+            "{\"command\":\"pwd\"}".to_string()
+        );
+        let usage = parsed.usage.expect("usage should be present");
+        assert_eq!(usage.input_tokens, Some(11));
+        assert_eq!(usage.output_tokens, Some(7));
+        assert_eq!(usage.cached_input_tokens, Some(3));
+    }
+
+    #[test]
+    fn parse_responses_chat_response_preserves_reasoning_items() {
+        let response = serde_json::json!({
+            "output": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_123",
+                    "encrypted_content": "opaque"
+                },
+                {
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "Done"
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let parsed = parse_responses_chat_response(response);
+        assert_eq!(parsed.text.as_deref(), Some("Done"));
+        let reasoning = parsed
+            .reasoning_content
+            .expect("reasoning content should be present");
+        assert!(reasoning.contains("\"type\":\"reasoning\""));
+        assert!(reasoning.contains("\"id\":\"rs_123\""));
+    }
+
+    #[test]
     fn parse_sse_text_reads_output_text_delta() {
         let payload = r#"data: {"type":"response.created","response":{"id":"resp_123"}}
 
@@ -1174,7 +1641,7 @@ data: [DONE]
             OpenAiCodexProvider::new(&options, None).expect("provider should initialize");
         let caps = provider.capabilities();
 
-        assert!(!caps.native_tool_calling);
+        assert!(caps.native_tool_calling);
         assert!(caps.vision);
     }
 }
