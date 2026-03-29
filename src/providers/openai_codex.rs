@@ -8,18 +8,33 @@ use crate::providers::traits::{
 use crate::providers::ProviderRuntimeOptions;
 use crate::tools::ToolSpec;
 use async_trait::async_trait;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::net::TcpStream;
+use tokio::sync::Mutex;
+use tokio_tungstenite::MaybeTlsStream;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 const DEFAULT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
+const DEFAULT_CODEX_WS_URL: &str = "wss://api.openai.com/v1/responses";
 const CODEX_RESPONSES_URL_ENV: &str = "ZEROCLAW_CODEX_RESPONSES_URL";
 const CODEX_BASE_URL_ENV: &str = "ZEROCLAW_CODEX_BASE_URL";
 const DEFAULT_CODEX_INSTRUCTIONS: &str =
     "You are ZeroClaw, a concise and helpful coding assistant.";
 const DEFAULT_CODEX_REASONING_EFFORT: &str = "low";
+const CODEX_WS_CONNECT_TIMEOUT_SECS: u64 = 8;
+const CODEX_WS_RESPONSE_TIMEOUT_SECS: u64 = 12;
+
+type CodexWsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct CodexWsSession {
+    stream: CodexWsStream,
+}
 
 pub struct OpenAiCodexProvider {
     auth: AuthService,
@@ -29,6 +44,7 @@ pub struct OpenAiCodexProvider {
     gateway_api_key: Option<String>,
     reasoning_effort: Option<String>,
     client: Client,
+    ws_session: Arc<Mutex<Option<CodexWsSession>>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -117,6 +133,7 @@ impl OpenAiCodexProvider {
                 .read_timeout(std::time::Duration::from_secs(300))
                 .build()
                 .unwrap_or_else(|_| Client::new()),
+            ws_session: Arc::new(Mutex::new(None)),
         })
     }
 }
@@ -306,6 +323,8 @@ fn decode_reasoning_history_items(raw: &str) -> Vec<Value> {
 
     let items = if let Some(array) = parsed.as_array() {
         array.clone()
+    } else if let Some(array) = parsed.get("reasoning_items").and_then(Value::as_array) {
+        array.clone()
     } else {
         vec![parsed]
     };
@@ -318,6 +337,50 @@ fn decode_reasoning_history_items(raw: &str) -> Vec<Value> {
                 .is_some_and(|kind| kind == "reasoning" || kind.starts_with("reasoning."))
         })
         .collect()
+}
+
+fn decode_reasoning_state(raw: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(raw).ok()
+}
+
+fn extract_reasoning_state_response_id(raw: &str) -> Option<String> {
+    decode_reasoning_state(raw)?
+        .get("response_id")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+}
+
+fn encode_reasoning_state(response: &Value) -> Option<String> {
+    let reasoning_items = response
+        .get("output")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| {
+                    item.get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|kind| kind == "reasoning" || kind.starts_with("reasoning."))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let response_id = response
+        .get("id")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+
+    if response_id.is_none() && reasoning_items.is_empty() {
+        return None;
+    }
+
+    serde_json::to_string(&json!({
+        "response_id": response_id,
+        "reasoning_items": reasoning_items,
+    }))
+    .ok()
 }
 
 fn build_native_responses_input(messages: &[ChatMessage]) -> anyhow::Result<(String, Vec<Value>)> {
@@ -442,6 +505,96 @@ fn build_native_responses_input(messages: &[ChatMessage]) -> anyhow::Result<(Str
     Ok((instructions, input))
 }
 
+fn extract_previous_response_turn(messages: &[ChatMessage]) -> anyhow::Result<Option<(String, Vec<Value>)>> {
+    let trailing_tool_start = messages
+        .iter()
+        .rposition(|msg| msg.role != "tool")
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+
+    if trailing_tool_start >= messages.len() {
+        return Ok(None);
+    }
+
+    let trailing_tools = &messages[trailing_tool_start..];
+    if trailing_tools.iter().any(|msg| msg.role != "tool") {
+        return Ok(None);
+    }
+
+    let Some(previous_msg) = trailing_tool_start
+        .checked_sub(1)
+        .and_then(|idx| messages.get(idx))
+    else {
+        return Ok(None);
+    };
+
+    if previous_msg.role != "assistant" {
+        return Ok(None);
+    }
+
+    let value = match serde_json::from_str::<Value>(&previous_msg.content) {
+        Ok(value) => value,
+        Err(_) => return Ok(None),
+    };
+
+    let previous_response_id = value
+        .get("response_id")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .or_else(|| {
+            value.get("reasoning_content")
+                .and_then(Value::as_str)
+                .and_then(extract_reasoning_state_response_id)
+        });
+    let Some(previous_response_id) = previous_response_id else {
+        return Ok(None);
+    };
+
+    let Some(tool_calls) = value.get("tool_calls").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    if tool_calls.is_empty() {
+        return Ok(None);
+    }
+
+    let mut input = Vec::with_capacity(trailing_tools.len());
+    for msg in trailing_tools {
+        let value = serde_json::from_str::<Value>(&msg.content).map_err(|err| {
+            anyhow::anyhow!("Invalid OpenAI Codex tool history payload: {err}")
+        })?;
+        let tool_call_id = value
+            .get("tool_call_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                anyhow::anyhow!("OpenAI Codex tool history payload is missing tool_call_id")
+            })?;
+        let content = value.get("content").and_then(Value::as_str).unwrap_or_default();
+        input.push(json!({
+            "type": "function_call_output",
+            "call_id": tool_call_id,
+            "output": content,
+        }));
+    }
+
+    Ok(Some((previous_response_id, input)))
+}
+
+fn build_native_responses_turn(
+    messages: &[ChatMessage],
+) -> anyhow::Result<(String, Vec<Value>, Option<String>)> {
+    let (instructions, input) = build_native_responses_input(messages)?;
+    let previous_response_id = extract_previous_response_turn(messages)?
+        .map(|(response_id, _)| response_id);
+    let incremental_input = extract_previous_response_turn(messages)?
+        .map(|(_, input)| input);
+
+    Ok((
+        instructions,
+        incremental_input.unwrap_or(input),
+        previous_response_id,
+    ))
+}
+
 fn clamp_reasoning_effort(model: &str, effort: &str) -> String {
     let id = normalize_model_id(model);
     // gpt-5-codex currently supports only low|medium|high.
@@ -530,23 +683,7 @@ fn extract_responses_usage(response: &Value) -> Option<TokenUsage> {
 }
 
 fn extract_responses_reasoning_content(response: &Value) -> Option<String> {
-    let items = response
-        .get("output")
-        .and_then(Value::as_array)?
-        .iter()
-        .filter(|item| {
-            item.get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| kind == "reasoning" || kind.starts_with("reasoning."))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-
-    if items.is_empty() {
-        None
-    } else {
-        serde_json::to_string(&items).ok()
-    }
+    encode_reasoning_state(response)
 }
 
 fn parse_responses_chat_response(response: Value) -> ProviderChatResponse {
@@ -679,6 +816,75 @@ fn parse_sse_text(body: &str) -> anyhow::Result<Option<String>> {
     }
 
     Ok(fallback_text)
+}
+
+fn parse_sse_response(body: &str) -> anyhow::Result<Option<Value>> {
+    let mut final_response = None;
+    let mut buffer = body.to_string();
+
+    let mut process_event = |event: Value| -> anyhow::Result<()> {
+        if let Some(message) = extract_stream_error_message(&event) {
+            return Err(anyhow::anyhow!("OpenAI Codex stream error: {message}"));
+        }
+
+        let event_type = event.get("type").and_then(Value::as_str);
+        if matches!(event_type, Some("response.completed" | "response.done")) {
+            if let Some(response) = event.get("response") {
+                final_response = Some(response.clone());
+            }
+        }
+
+        Ok(())
+    };
+
+    let mut process_chunk = |chunk: &str| -> anyhow::Result<()> {
+        let data_lines: Vec<String> = chunk
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(|line| line.trim().to_string())
+            .collect();
+        if data_lines.is_empty() {
+            return Ok(());
+        }
+
+        let joined = data_lines.join("\n");
+        let trimmed = joined.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return Ok(());
+        }
+
+        if let Ok(event) = serde_json::from_str::<Value>(trimmed) {
+            return process_event(event);
+        }
+
+        for line in data_lines {
+            let line = line.trim();
+            if line.is_empty() || line == "[DONE]" {
+                continue;
+            }
+            if let Ok(event) = serde_json::from_str::<Value>(line) {
+                process_event(event)?;
+            }
+        }
+
+        Ok(())
+    };
+
+    loop {
+        let Some(idx) = buffer.find("\n\n") else {
+            break;
+        };
+
+        let chunk = buffer[..idx].to_string();
+        buffer = buffer[idx + 2..].to_string();
+        process_chunk(&chunk)?;
+    }
+
+    if !buffer.trim().is_empty() {
+        process_chunk(&buffer)?;
+    }
+
+    Ok(final_response)
 }
 
 fn extract_stream_error_message(event: &Value) -> Option<String> {
@@ -828,6 +1034,70 @@ async fn decode_responses_body(response: reqwest::Response) -> anyhow::Result<St
     extract_responses_text(&parsed).ok_or_else(|| anyhow::anyhow!("No response from OpenAI Codex"))
 }
 
+async fn decode_responses_json_body(response: reqwest::Response) -> anyhow::Result<Value> {
+    let mut body = String::new();
+    let mut pending_utf8 = Vec::new();
+    let mut stream = response.bytes_stream();
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk
+            .map_err(|err| anyhow::anyhow!("error reading OpenAI Codex response stream: {err}"))?;
+        append_utf8_stream_chunk(&mut body, &mut pending_utf8, &bytes)?;
+    }
+
+    if !pending_utf8.is_empty() {
+        let err = std::str::from_utf8(&pending_utf8)
+            .expect_err("pending bytes should be invalid UTF-8 at end of stream");
+        return Err(anyhow::anyhow!(
+            "OpenAI Codex response ended with incomplete UTF-8: {err}"
+        ));
+    }
+
+    if let Some(response) = parse_sse_response(&body)? {
+        return Ok(response);
+    }
+
+    let body_trimmed = body.trim_start();
+    let looks_like_sse = body_trimmed.starts_with("event:") || body_trimmed.starts_with("data:");
+    if looks_like_sse {
+        return Err(anyhow::anyhow!(
+            "No completed response from OpenAI Codex stream payload: {}",
+            super::sanitize_api_error(&body)
+        ));
+    }
+
+    serde_json::from_str(&body).map_err(|err| {
+        anyhow::anyhow!(
+            "OpenAI Codex JSON parse failed: {err}. Payload: {}",
+            super::sanitize_api_error(&body)
+        )
+    })
+}
+
+fn extract_ws_response_text(response: &Value) -> Option<String> {
+    response
+        .get("output_text")
+        .and_then(Value::as_str)
+        .and_then(|text| first_nonempty(Some(text)))
+        .or_else(|| {
+            parse_responses_chat_response(response.clone())
+                .text
+                .and_then(|text| first_nonempty(Some(&text)))
+        })
+}
+
+fn default_ws_request(
+    url: &str,
+    bearer_token: &str,
+) -> anyhow::Result<tokio_tungstenite::tungstenite::http::Request<()>> {
+    tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(url)
+        .header("Authorization", format!("Bearer {bearer_token}"))
+        .header("OpenAI-Beta", "responses-websocket=v1")
+        .body(())
+        .map_err(|err| anyhow::anyhow!("failed to build OpenAI Codex websocket request: {err}"))
+}
+
 impl OpenAiCodexProvider {
     async fn resolve_auth_headers(
         &self,
@@ -902,6 +1172,90 @@ impl OpenAiCodexProvider {
         Ok((use_gateway_api_key_auth, bearer_token, access_token, account_id))
     }
 
+    async fn connect_ws(&self, bearer_token: &str) -> anyhow::Result<CodexWsSession> {
+        let request = default_ws_request(DEFAULT_CODEX_WS_URL, bearer_token)?;
+        let (stream, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(CODEX_WS_CONNECT_TIMEOUT_SECS),
+            tokio_tungstenite::connect_async(request),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("OpenAI Codex websocket connect timed out"))??;
+        Ok(CodexWsSession { stream })
+    }
+
+    async fn send_ws_request(
+        &self,
+        request: Value,
+        bearer_token: &str,
+    ) -> anyhow::Result<Value> {
+        let mut session_guard = self.ws_session.lock().await;
+        if session_guard.is_none() {
+            *session_guard = Some(self.connect_ws(bearer_token).await?);
+        }
+
+        let request_text = serde_json::to_string(&request)?;
+        let session = session_guard
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("OpenAI Codex websocket session unavailable"))?;
+
+        if let Err(err) = session.stream.send(WsMessage::Text(request_text.into())).await {
+            *session_guard = None;
+            return Err(anyhow::anyhow!("OpenAI Codex websocket send failed: {err}"));
+        }
+
+        let mut fallback_text = String::new();
+        loop {
+            let next = tokio::time::timeout(
+                std::time::Duration::from_secs(CODEX_WS_RESPONSE_TIMEOUT_SECS),
+                session.stream.next(),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("OpenAI Codex websocket response timed out"))?;
+            let Some(message) = next else {
+                *session_guard = None;
+                anyhow::bail!("OpenAI Codex websocket closed before completion");
+            };
+
+            let message =
+                message.map_err(|err| anyhow::anyhow!("OpenAI Codex websocket read failed: {err}"))?;
+
+            match message {
+                WsMessage::Text(text) => {
+                    let event: Value = serde_json::from_str(&text).map_err(|err| {
+                        anyhow::anyhow!("OpenAI Codex websocket JSON parse failed: {err}")
+                    })?;
+                    if let Some(message) = extract_stream_error_message(&event) {
+                        return Err(anyhow::anyhow!("OpenAI Codex websocket error: {message}"));
+                    }
+                    match event.get("type").and_then(Value::as_str) {
+                        Some("response.output_text.delta") => {
+                            if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                                fallback_text.push_str(delta);
+                            }
+                        }
+                        Some("response.completed" | "response.done") => {
+                            if let Some(response) = event.get("response") {
+                                return Ok(response.clone());
+                            }
+                        }
+                        Some("response.failed") => {
+                            return Err(anyhow::anyhow!(
+                                "OpenAI Codex websocket response failed: {}",
+                                super::sanitize_api_error(&text)
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                WsMessage::Close(_) => {
+                    *session_guard = None;
+                    anyhow::bail!("OpenAI Codex websocket closed by server");
+                }
+                _ => {}
+            }
+        }
+    }
+
     async fn send_responses_request(
         &self,
         input: Vec<ResponsesInput>,
@@ -967,6 +1321,41 @@ impl OpenAiCodexProvider {
         decode_responses_body(response).await
     }
 
+    async fn send_responses_request_ws(
+        &self,
+        input: Vec<Value>,
+        instructions: String,
+        model: &str,
+    ) -> anyhow::Result<String> {
+        let (_, bearer_token, _, _) = self.resolve_auth_headers().await?;
+        let normalized_model = normalize_model_id(model);
+        let request = json!({
+            "type": "response.create",
+            "model": normalized_model,
+            "store": false,
+            "input": input,
+            "instructions": instructions,
+            "text": {
+                "verbosity": "medium",
+            },
+            "reasoning": {
+                "effort": resolve_reasoning_effort(
+                    normalized_model,
+                    self.reasoning_effort.as_deref(),
+                ),
+                "summary": "auto",
+            },
+        });
+        let response = self
+            .send_ws_request(
+                request,
+                bearer_token.as_deref().unwrap_or_default(),
+            )
+            .await?;
+        extract_ws_response_text(&response)
+            .ok_or_else(|| anyhow::anyhow!("No response from OpenAI Codex websocket"))
+    }
+
     async fn send_native_responses_request(
         &self,
         messages: &[ChatMessage],
@@ -976,14 +1365,14 @@ impl OpenAiCodexProvider {
         let (use_gateway_api_key_auth, bearer_token, access_token, account_id) =
             self.resolve_auth_headers().await?;
         let normalized_model = normalize_model_id(model);
-        let (instructions, input) = build_native_responses_input(messages)?;
+        let (instructions, input, previous_response_id) = build_native_responses_turn(messages)?;
 
-        let request = json!({
+        let mut request = json!({
             "model": normalized_model,
             "input": input,
             "instructions": instructions,
             "store": false,
-            "stream": false,
+            "stream": true,
             "text": {
                 "verbosity": "medium",
             },
@@ -1003,6 +1392,9 @@ impl OpenAiCodexProvider {
             "parallel_tool_calls": true,
             "tools": convert_native_tools(tools),
         });
+        if let Some(previous_response_id) = previous_response_id {
+            request["previous_response_id"] = Value::String(previous_response_id);
+        }
 
         let mut request_builder = self
             .client
@@ -1013,6 +1405,7 @@ impl OpenAiCodexProvider {
             )
             .header("OpenAI-Beta", "responses=experimental")
             .header("originator", "pi")
+            .header("accept", "text/event-stream")
             .header("Content-Type", "application/json");
 
         if let Some(account_id) = account_id.as_deref() {
@@ -1028,13 +1421,84 @@ impl OpenAiCodexProvider {
             }
         }
 
-        let response = request_builder.json(&request).send().await?;
+        let response = request_builder
+            .try_clone()
+            .ok_or_else(|| anyhow::anyhow!("failed to clone OpenAI Codex request builder"))?
+            .json(&request)
+            .send()
+            .await?;
 
         if !response.status().is_success() {
-            return Err(super::api_error("OpenAI Codex", response).await);
+            let status = response.status();
+            let error_body = response.text().await.unwrap_or_default();
+            if status.as_u16() == 400
+                && error_body.contains("Unsupported parameter: previous_response_id")
+            {
+                let (_, full_input) = build_native_responses_input(messages)?;
+                request.as_object_mut().map(|obj| obj.remove("previous_response_id"));
+                request["input"] = Value::Array(full_input);
+                let retry_response = request_builder.json(&request).send().await?;
+                if !retry_response.status().is_success() {
+                    return Err(super::api_error("OpenAI Codex", retry_response).await);
+                }
+                let body = decode_responses_json_body(retry_response).await?;
+                return Ok(parse_responses_chat_response(body));
+            }
+            return Err(anyhow::anyhow!(
+                "OpenAI Codex API error ({}): {}",
+                status,
+                super::sanitize_api_error(&error_body)
+            ));
         }
 
-        let body = response.json::<Value>().await?;
+        let body = decode_responses_json_body(response).await?;
+        Ok(parse_responses_chat_response(body))
+    }
+
+    async fn send_native_responses_request_ws(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[ToolSpec]>,
+        model: &str,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        let (_, bearer_token, _, _) = self.resolve_auth_headers().await?;
+        let normalized_model = normalize_model_id(model);
+        let (instructions, input, previous_response_id) = build_native_responses_turn(messages)?;
+
+        let mut request = json!({
+            "type": "response.create",
+            "model": normalized_model,
+            "store": false,
+            "input": input,
+            "instructions": instructions,
+            "tools": convert_native_tools(tools),
+            "tool_choice": if tools.is_some_and(|items| !items.is_empty()) {
+                Value::String("auto".to_string())
+            } else {
+                Value::String("none".to_string())
+            },
+            "parallel_tool_calls": true,
+            "text": {
+                "verbosity": "medium",
+            },
+            "reasoning": {
+                "effort": resolve_reasoning_effort(
+                    normalized_model,
+                    self.reasoning_effort.as_deref(),
+                ),
+                "summary": "auto",
+            },
+        });
+        if let Some(previous_response_id) = previous_response_id {
+            request["previous_response_id"] = Value::String(previous_response_id);
+        }
+
+        let body = self
+            .send_ws_request(
+                request,
+                bearer_token.as_deref().unwrap_or_default(),
+            )
+            .await?;
         Ok(parse_responses_chat_response(body))
     }
 }
@@ -1072,10 +1536,23 @@ impl Provider for OpenAiCodexProvider {
         // Normalize images: convert file paths to data URIs
         let config = crate::config::MultimodalConfig::default();
         let prepared = crate::multimodal::prepare_messages_for_provider(&messages, &config).await?;
-
-        let (instructions, input) = build_responses_input(&prepared.messages);
-        self.send_responses_request(input, instructions, model)
-            .await
+        let (instructions, input) = build_native_responses_input(&prepared.messages)?;
+        if !self.custom_endpoint {
+            match self
+                .send_responses_request_ws(input.clone(), instructions.clone(), model)
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "OpenAI Codex websocket request failed; falling back to HTTP"
+                    );
+                }
+            }
+        }
+        let (http_instructions, http_input) = build_responses_input(&prepared.messages);
+        self.send_responses_request(http_input, http_instructions, model).await
     }
 
     async fn chat_with_history(
@@ -1087,10 +1564,23 @@ impl Provider for OpenAiCodexProvider {
         // Normalize image markers: convert file paths to data URIs
         let config = crate::config::MultimodalConfig::default();
         let prepared = crate::multimodal::prepare_messages_for_provider(messages, &config).await?;
-
-        let (instructions, input) = build_responses_input(&prepared.messages);
-        self.send_responses_request(input, instructions, model)
-            .await
+        let (instructions, input) = build_native_responses_input(&prepared.messages)?;
+        if !self.custom_endpoint {
+            match self
+                .send_responses_request_ws(input.clone(), instructions.clone(), model)
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "OpenAI Codex websocket request failed; falling back to HTTP"
+                    );
+                }
+            }
+        }
+        let (http_instructions, http_input) = build_responses_input(&prepared.messages);
+        self.send_responses_request(http_input, http_instructions, model).await
     }
 
     async fn chat(
@@ -1102,8 +1592,21 @@ impl Provider for OpenAiCodexProvider {
         let config = crate::config::MultimodalConfig::default();
         let prepared =
             crate::multimodal::prepare_messages_for_provider(request.messages, &config).await?;
-        self.send_native_responses_request(&prepared.messages, request.tools, model)
-            .await
+        if !self.custom_endpoint {
+            match self
+                .send_native_responses_request_ws(&prepared.messages, request.tools, model)
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "OpenAI Codex websocket request failed; falling back to HTTP"
+                    );
+                }
+            }
+        }
+        self.send_native_responses_request(&prepared.messages, request.tools, model).await
     }
 }
 
