@@ -1090,10 +1090,19 @@ fn default_ws_request(
     url: &str,
     bearer_token: &str,
 ) -> anyhow::Result<tokio_tungstenite::tungstenite::http::Request<()>> {
+    // Generate a valid Sec-WebSocket-Key (RFC 6455 §4.1): base64-encoded 16 random bytes.
+    use base64::Engine as _;
+    let key_bytes: [u8; 16] = rand::random();
+    let ws_key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
+
     tokio_tungstenite::tungstenite::http::Request::builder()
         .uri(url)
         .header("Authorization", format!("Bearer {bearer_token}"))
         .header("OpenAI-Beta", "responses-websocket=v1")
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", ws_key)
         .body(())
         .map_err(|err| anyhow::anyhow!("failed to build OpenAI Codex websocket request: {err}"))
 }
