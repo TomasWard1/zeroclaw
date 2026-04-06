@@ -29,11 +29,13 @@ const DEFAULT_CODEX_INSTRUCTIONS: &str =
 const DEFAULT_CODEX_REASONING_EFFORT: &str = "low";
 const CODEX_WS_CONNECT_TIMEOUT_SECS: u64 = 8;
 const CODEX_WS_RESPONSE_TIMEOUT_SECS: u64 = 12;
+const CODEX_WS_PING_INTERVAL_SECS: u64 = 30;
 
 type CodexWsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 struct CodexWsSession {
     stream: CodexWsStream,
+    last_activity: tokio::time::Instant,
 }
 
 pub struct OpenAiCodexProvider {
@@ -1189,7 +1191,10 @@ impl OpenAiCodexProvider {
         )
         .await
         .map_err(|_| anyhow::anyhow!("OpenAI Codex websocket connect timed out"))??;
-        Ok(CodexWsSession { stream })
+        Ok(CodexWsSession {
+            stream,
+            last_activity: tokio::time::Instant::now(),
+        })
     }
 
     async fn send_ws_request(
@@ -1202,18 +1207,42 @@ impl OpenAiCodexProvider {
             *session_guard = Some(self.connect_ws(bearer_token).await?);
         }
 
-        let request_text = serde_json::to_string(&request)?;
-        let session = session_guard
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("OpenAI Codex websocket session unavailable"))?;
+        // Send keepalive ping if connection has been idle
+        {
+            let session = session_guard.as_mut().unwrap();
+            if session.last_activity.elapsed()
+                > std::time::Duration::from_secs(CODEX_WS_PING_INTERVAL_SECS)
+            {
+                if let Err(err) = session.stream.send(WsMessage::Ping(vec![].into())).await {
+                    tracing::debug!(error = %err, "OpenAI Codex websocket ping failed, reconnecting");
+                    *session_guard = None;
+                    *session_guard = Some(self.connect_ws(bearer_token).await?);
+                } else {
+                    session.last_activity = tokio::time::Instant::now();
+                }
+            }
+        }
 
-        if let Err(err) = session.stream.send(WsMessage::Text(request_text.into())).await {
-            *session_guard = None;
-            return Err(anyhow::anyhow!("OpenAI Codex websocket send failed: {err}"));
+        let request_text = serde_json::to_string(&request)?;
+
+        // Send request — scope the borrow so it doesn't conflict with loop borrows
+        {
+            let session = session_guard
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("OpenAI Codex websocket session unavailable"))?;
+            if let Err(err) = session.stream.send(WsMessage::Text(request_text.into())).await {
+                *session_guard = None;
+                return Err(anyhow::anyhow!("OpenAI Codex websocket send failed: {err}"));
+            }
+            session.last_activity = tokio::time::Instant::now();
         }
 
         let mut fallback_text = String::new();
         loop {
+            let session = session_guard
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("OpenAI Codex websocket session unavailable"))?;
+
             let next = tokio::time::timeout(
                 std::time::Duration::from_secs(CODEX_WS_RESPONSE_TIMEOUT_SECS),
                 session.stream.next(),
@@ -1230,7 +1259,11 @@ impl OpenAiCodexProvider {
 
             match message {
                 WsMessage::Text(text) => {
+                    if let Some(s) = session_guard.as_mut() {
+                        s.last_activity = tokio::time::Instant::now();
+                    }
                     let event: Value = serde_json::from_str(&text).map_err(|err| {
+                        *session_guard = None; // Don't reuse corrupted session
                         anyhow::anyhow!("OpenAI Codex websocket JSON parse failed: {err}")
                     })?;
                     if let Some(message) = extract_stream_error_message(&event) {
@@ -1254,6 +1287,11 @@ impl OpenAiCodexProvider {
                             ));
                         }
                         _ => {}
+                    }
+                }
+                WsMessage::Pong(_) => {
+                    if let Some(s) = session_guard.as_mut() {
+                        s.last_activity = tokio::time::Instant::now();
                     }
                 }
                 WsMessage::Close(_) => {
@@ -2119,5 +2157,255 @@ data: [DONE]
 
         assert!(caps.native_tool_calling);
         assert!(caps.vision);
+    }
+
+    // ── Reasoning state round-trip ──────────────────────────────────────
+
+    #[test]
+    fn encode_decode_reasoning_state_round_trip() {
+        let response = serde_json::json!({
+            "id": "resp_abc123",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_001",
+                    "encrypted_content": "opaque-encrypted-data"
+                },
+                {
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "Done"}]
+                }
+            ]
+        });
+
+        let encoded = encode_reasoning_state(&response)
+            .expect("should encode reasoning state");
+
+        let response_id = extract_reasoning_state_response_id(&encoded);
+        assert_eq!(response_id.as_deref(), Some("resp_abc123"));
+
+        let items = decode_reasoning_history_items(&encoded);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["type"], "reasoning");
+        assert_eq!(items[0]["id"], "rs_001");
+    }
+
+    #[test]
+    fn encode_reasoning_state_returns_none_without_reasoning_or_id() {
+        let response = serde_json::json!({
+            "output": [{
+                "type": "message",
+                "content": [{"type": "output_text", "text": "Hello"}]
+            }]
+        });
+        assert!(encode_reasoning_state(&response).is_none());
+    }
+
+    #[test]
+    fn decode_reasoning_history_items_handles_malformed_json() {
+        assert!(decode_reasoning_history_items("not json").is_empty());
+        assert!(decode_reasoning_history_items("").is_empty());
+        assert!(decode_reasoning_history_items("null").is_empty());
+    }
+
+    #[test]
+    fn decode_reasoning_history_items_filters_non_reasoning_types() {
+        let raw = serde_json::json!({
+            "reasoning_items": [
+                {"type": "reasoning", "id": "rs_1"},
+                {"type": "message", "id": "msg_1"},
+                {"type": "reasoning.encrypted", "id": "rs_2"},
+            ]
+        }).to_string();
+
+        let items = decode_reasoning_history_items(&raw);
+        assert_eq!(items.len(), 2);
+    }
+
+    // ── Native input edge cases ────────────────────────────────────────
+
+    #[test]
+    fn build_native_responses_input_handles_empty_tool_calls() {
+        let messages = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::assistant(
+                serde_json::json!({
+                    "content": "No tools needed",
+                    "tool_calls": [],
+                })
+                .to_string(),
+            ),
+        ];
+
+        let (_, input) = build_native_responses_input(&messages).unwrap();
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["type"], "message");
+    }
+
+    #[test]
+    fn build_native_responses_input_handles_plain_text_assistant() {
+        let messages = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("hi"),
+            ChatMessage::assistant("just plain text, not JSON"),
+        ];
+
+        let (_, input) = build_native_responses_input(&messages).unwrap();
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[1]["type"], "message");
+        assert_eq!(input[1]["role"], "assistant");
+    }
+
+    #[test]
+    fn build_native_responses_input_rejects_tool_without_call_id() {
+        let messages = vec![
+            ChatMessage::tool(
+                serde_json::json!({
+                    "content": "result without tool_call_id"
+                })
+                .to_string(),
+            ),
+        ];
+
+        let result = build_native_responses_input(&messages);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("missing tool_call_id"));
+    }
+
+    #[test]
+    fn build_native_responses_input_rejects_invalid_tool_json() {
+        let messages = vec![ChatMessage::tool("not valid json")];
+        let result = build_native_responses_input(&messages);
+        assert!(result.is_err());
+    }
+
+    // ── extract_previous_response_turn ─────────────────────────────────
+
+    #[test]
+    fn extract_previous_response_turn_returns_none_without_trailing_tools() {
+        let messages = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("hello"),
+            ChatMessage::assistant("hi"),
+        ];
+        assert!(extract_previous_response_turn(&messages).unwrap().is_none());
+    }
+
+    #[test]
+    fn extract_previous_response_turn_returns_none_without_response_id() {
+        let messages = vec![
+            ChatMessage::assistant(
+                serde_json::json!({
+                    "content": "I'll check",
+                    "tool_calls": [{"id": "c1", "name": "shell", "arguments": "{}"}],
+                }).to_string(),
+            ),
+            ChatMessage::tool(
+                serde_json::json!({
+                    "tool_call_id": "c1",
+                    "content": "result",
+                }).to_string(),
+            ),
+        ];
+        assert!(extract_previous_response_turn(&messages).unwrap().is_none());
+    }
+
+    #[test]
+    fn extract_previous_response_turn_extracts_with_response_id() {
+        let messages = vec![
+            ChatMessage::user("check files"),
+            ChatMessage::assistant(
+                serde_json::json!({
+                    "content": "checking",
+                    "response_id": "resp_xyz",
+                    "tool_calls": [{"id": "c1", "name": "file_read", "arguments": "{}"}],
+                }).to_string(),
+            ),
+            ChatMessage::tool(
+                serde_json::json!({
+                    "tool_call_id": "c1",
+                    "content": "file contents",
+                }).to_string(),
+            ),
+        ];
+
+        let result = extract_previous_response_turn(&messages).unwrap();
+        assert!(result.is_some());
+        let (response_id, input) = result.unwrap();
+        assert_eq!(response_id, "resp_xyz");
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["type"], "function_call_output");
+        assert_eq!(input[0]["call_id"], "c1");
+    }
+
+    #[test]
+    fn build_native_responses_turn_uses_incremental_input_when_available() {
+        let messages = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("check files"),
+            ChatMessage::assistant(
+                serde_json::json!({
+                    "content": "checking",
+                    "response_id": "resp_xyz",
+                    "tool_calls": [{"id": "c1", "name": "shell", "arguments": "{}"}],
+                }).to_string(),
+            ),
+            ChatMessage::tool(
+                serde_json::json!({
+                    "tool_call_id": "c1",
+                    "content": "output",
+                }).to_string(),
+            ),
+        ];
+
+        let (instructions, input, prev_id) = build_native_responses_turn(&messages).unwrap();
+        assert_eq!(instructions, "sys");
+        assert_eq!(prev_id.as_deref(), Some("resp_xyz"));
+        assert_eq!(input.len(), 1);
+        assert_eq!(input[0]["type"], "function_call_output");
+    }
+
+    // ── WS response parsing ────────────────────────────────────────────
+
+    #[test]
+    fn parse_responses_chat_response_generates_uuid_for_missing_call_id() {
+        let response = serde_json::json!({
+            "output": [{
+                "type": "function_call",
+                "name": "shell",
+                "arguments": "{}"
+            }]
+        });
+
+        let parsed = parse_responses_chat_response(response);
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert!(!parsed.tool_calls[0].id.is_empty());
+        assert!(parsed.tool_calls[0].id.contains('-'));
+    }
+
+    #[test]
+    fn parse_responses_chat_response_handles_empty_output() {
+        let response = serde_json::json!({"output": []});
+        let parsed = parse_responses_chat_response(response);
+        assert!(parsed.text.is_none());
+        assert!(parsed.tool_calls.is_empty());
+        assert!(parsed.usage.is_none());
+    }
+
+    #[test]
+    fn extract_ws_response_text_prefers_output_text_field() {
+        let response = serde_json::json!({
+            "output_text": "direct text",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "nested"}]}]
+        });
+        assert_eq!(extract_ws_response_text(&response).as_deref(), Some("direct text"));
+    }
+
+    // ── Keepalive config ───────────────────────────────────────────────
+
+    #[test]
+    fn codex_ws_ping_interval_is_reasonable() {
+        assert!(CODEX_WS_PING_INTERVAL_SECS >= 15);
+        assert!(CODEX_WS_PING_INTERVAL_SECS <= 45);
     }
 }
