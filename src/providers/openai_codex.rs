@@ -1,11 +1,11 @@
 use crate::auth::AuthService;
 use crate::auth::openai_oauth::extract_account_id_from_jwt;
 use crate::multimodal;
+use crate::providers::ProviderRuntimeOptions;
 use crate::providers::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
     Provider, ProviderCapabilities, TokenUsage, ToolCall as ProviderToolCall, ToolsPayload,
 };
-use crate::providers::ProviderRuntimeOptions;
 use crate::tools::ToolSpec;
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
@@ -483,11 +483,12 @@ fn build_native_responses_input(messages: &[ChatMessage]) -> anyhow::Result<(Str
                     .get("tool_call_id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "OpenAI Codex tool history payload is missing tool_call_id"
-                        )
+                        anyhow::anyhow!("OpenAI Codex tool history payload is missing tool_call_id")
                     })?;
-                let content = value.get("content").and_then(Value::as_str).unwrap_or_default();
+                let content = value
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 input.push(json!({
                     "type": "function_call_output",
                     "call_id": tool_call_id,
@@ -507,7 +508,9 @@ fn build_native_responses_input(messages: &[ChatMessage]) -> anyhow::Result<(Str
     Ok((instructions, input))
 }
 
-fn extract_previous_response_turn(messages: &[ChatMessage]) -> anyhow::Result<Option<(String, Vec<Value>)>> {
+fn extract_previous_response_turn(
+    messages: &[ChatMessage],
+) -> anyhow::Result<Option<(String, Vec<Value>)>> {
     let trailing_tool_start = messages
         .iter()
         .rposition(|msg| msg.role != "tool")
@@ -544,7 +547,8 @@ fn extract_previous_response_turn(messages: &[ChatMessage]) -> anyhow::Result<Op
         .and_then(Value::as_str)
         .map(ToString::to_string)
         .or_else(|| {
-            value.get("reasoning_content")
+            value
+                .get("reasoning_content")
                 .and_then(Value::as_str)
                 .and_then(extract_reasoning_state_response_id)
         });
@@ -561,16 +565,18 @@ fn extract_previous_response_turn(messages: &[ChatMessage]) -> anyhow::Result<Op
 
     let mut input = Vec::with_capacity(trailing_tools.len());
     for msg in trailing_tools {
-        let value = serde_json::from_str::<Value>(&msg.content).map_err(|err| {
-            anyhow::anyhow!("Invalid OpenAI Codex tool history payload: {err}")
-        })?;
+        let value = serde_json::from_str::<Value>(&msg.content)
+            .map_err(|err| anyhow::anyhow!("Invalid OpenAI Codex tool history payload: {err}"))?;
         let tool_call_id = value
             .get("tool_call_id")
             .and_then(Value::as_str)
             .ok_or_else(|| {
                 anyhow::anyhow!("OpenAI Codex tool history payload is missing tool_call_id")
             })?;
-        let content = value.get("content").and_then(Value::as_str).unwrap_or_default();
+        let content = value
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         input.push(json!({
             "type": "function_call_output",
             "call_id": tool_call_id,
@@ -585,10 +591,9 @@ fn build_native_responses_turn(
     messages: &[ChatMessage],
 ) -> anyhow::Result<(String, Vec<Value>, Option<String>)> {
     let (instructions, input) = build_native_responses_input(messages)?;
-    let previous_response_id = extract_previous_response_turn(messages)?
-        .map(|(response_id, _)| response_id);
-    let incremental_input = extract_previous_response_turn(messages)?
-        .map(|(_, input)| input);
+    let previous_response_id =
+        extract_previous_response_turn(messages)?.map(|(response_id, _)| response_id);
+    let incremental_input = extract_previous_response_turn(messages)?.map(|(_, input)| input);
 
     Ok((
         instructions,
@@ -1112,12 +1117,7 @@ fn default_ws_request(
 impl OpenAiCodexProvider {
     async fn resolve_auth_headers(
         &self,
-    ) -> anyhow::Result<(
-        bool,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    )> {
+    ) -> anyhow::Result<(bool, Option<String>, Option<String>, Option<String>)> {
         let use_gateway_api_key_auth = self.custom_endpoint && self.gateway_api_key.is_some();
         let profile = match self
             .auth
@@ -1180,7 +1180,12 @@ impl OpenAiCodexProvider {
             access_token.clone()
         };
 
-        Ok((use_gateway_api_key_auth, bearer_token, access_token, account_id))
+        Ok((
+            use_gateway_api_key_auth,
+            bearer_token,
+            access_token,
+            account_id,
+        ))
     }
 
     async fn connect_ws(&self, bearer_token: &str) -> anyhow::Result<CodexWsSession> {
@@ -1197,11 +1202,7 @@ impl OpenAiCodexProvider {
         })
     }
 
-    async fn send_ws_request(
-        &self,
-        request: Value,
-        bearer_token: &str,
-    ) -> anyhow::Result<Value> {
+    async fn send_ws_request(&self, request: Value, bearer_token: &str) -> anyhow::Result<Value> {
         let mut session_guard = self.ws_session.lock().await;
         if session_guard.is_none() {
             *session_guard = Some(self.connect_ws(bearer_token).await?);
@@ -1230,7 +1231,11 @@ impl OpenAiCodexProvider {
             let session = session_guard
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("OpenAI Codex websocket session unavailable"))?;
-            if let Err(err) = session.stream.send(WsMessage::Text(request_text.into())).await {
+            if let Err(err) = session
+                .stream
+                .send(WsMessage::Text(request_text.into()))
+                .await
+            {
                 *session_guard = None;
                 return Err(anyhow::anyhow!("OpenAI Codex websocket send failed: {err}"));
             }
@@ -1254,8 +1259,8 @@ impl OpenAiCodexProvider {
                 anyhow::bail!("OpenAI Codex websocket closed before completion");
             };
 
-            let message =
-                message.map_err(|err| anyhow::anyhow!("OpenAI Codex websocket read failed: {err}"))?;
+            let message = message
+                .map_err(|err| anyhow::anyhow!("OpenAI Codex websocket read failed: {err}"))?;
 
             match message {
                 WsMessage::Text(text) => {
@@ -1380,10 +1385,8 @@ impl OpenAiCodexProvider {
                 let mut non_streaming_request = request.clone();
                 non_streaming_request.stream = false;
 
-                let non_streaming_response = request_builder
-                    .json(&non_streaming_request)
-                    .send()
-                    .await?;
+                let non_streaming_response =
+                    request_builder.json(&non_streaming_request).send().await?;
 
                 if !non_streaming_response.status().is_success() {
                     return Err(super::api_error("OpenAI Codex", non_streaming_response).await);
@@ -1420,10 +1423,7 @@ impl OpenAiCodexProvider {
             },
         });
         let response = self
-            .send_ws_request(
-                request,
-                bearer_token.as_deref().unwrap_or_default(),
-            )
+            .send_ws_request(request, bearer_token.as_deref().unwrap_or_default())
             .await?;
         extract_ws_response_text(&response)
             .ok_or_else(|| anyhow::anyhow!("No response from OpenAI Codex websocket"))
@@ -1508,7 +1508,9 @@ impl OpenAiCodexProvider {
                 && error_body.contains("Unsupported parameter: previous_response_id")
             {
                 let (_, full_input) = build_native_responses_input(messages)?;
-                request.as_object_mut().map(|obj| obj.remove("previous_response_id"));
+                request
+                    .as_object_mut()
+                    .map(|obj| obj.remove("previous_response_id"));
                 request["input"] = Value::Array(full_input);
                 let retry_response = request_builder.json(&request).send().await?;
                 if !retry_response.status().is_success() {
@@ -1532,10 +1534,7 @@ impl OpenAiCodexProvider {
                     "OpenAI Codex native streaming failed, retrying with non-streaming request"
                 );
                 request["stream"] = serde_json::Value::Bool(false);
-                let non_streaming_response = request_builder
-                    .json(&request)
-                    .send()
-                    .await?;
+                let non_streaming_response = request_builder.json(&request).send().await?;
                 if !non_streaming_response.status().is_success() {
                     return Err(super::api_error("OpenAI Codex", non_streaming_response).await);
                 }
@@ -1584,10 +1583,7 @@ impl OpenAiCodexProvider {
         }
 
         let body = self
-            .send_ws_request(
-                request,
-                bearer_token.as_deref().unwrap_or_default(),
-            )
+            .send_ws_request(request, bearer_token.as_deref().unwrap_or_default())
             .await?;
         Ok(parse_responses_chat_response(body))
     }
@@ -1642,7 +1638,8 @@ impl Provider for OpenAiCodexProvider {
             }
         }
         let (http_instructions, http_input) = build_responses_input(&prepared.messages);
-        self.send_responses_request(http_input, http_instructions, model).await
+        self.send_responses_request(http_input, http_instructions, model)
+            .await
     }
 
     async fn chat_with_history(
@@ -1670,7 +1667,8 @@ impl Provider for OpenAiCodexProvider {
             }
         }
         let (http_instructions, http_input) = build_responses_input(&prepared.messages);
-        self.send_responses_request(http_input, http_instructions, model).await
+        self.send_responses_request(http_input, http_instructions, model)
+            .await
     }
 
     async fn chat(
@@ -1696,7 +1694,8 @@ impl Provider for OpenAiCodexProvider {
                 }
             }
         }
-        self.send_native_responses_request(&prepared.messages, request.tools, model).await
+        self.send_native_responses_request(&prepared.messages, request.tools, model)
+            .await
     }
 }
 
@@ -1931,10 +1930,7 @@ mod tests {
     fn resolve_reasoning_effort_defaults_to_low_for_codex_models() {
         let _lock = env_lock();
         let _guard = EnvGuard::set("ZEROCLAW_CODEX_REASONING_EFFORT", None);
-        assert_eq!(
-            resolve_reasoning_effort("gpt-5.4", None),
-            "low".to_string()
-        );
+        assert_eq!(resolve_reasoning_effort("gpt-5.4", None), "low".to_string());
         assert_eq!(
             resolve_reasoning_effort("gpt-5.3-codex", None),
             "low".to_string()
@@ -2257,8 +2253,7 @@ data: [DONE]
             ]
         });
 
-        let encoded = encode_reasoning_state(&response)
-            .expect("should encode reasoning state");
+        let encoded = encode_reasoning_state(&response).expect("should encode reasoning state");
 
         let response_id = extract_reasoning_state_response_id(&encoded);
         assert_eq!(response_id.as_deref(), Some("resp_abc123"));
@@ -2295,7 +2290,8 @@ data: [DONE]
                 {"type": "message", "id": "msg_1"},
                 {"type": "reasoning.encrypted", "id": "rs_2"},
             ]
-        }).to_string();
+        })
+        .to_string();
 
         let items = decode_reasoning_history_items(&raw);
         assert_eq!(items.len(), 2);
@@ -2337,18 +2333,21 @@ data: [DONE]
 
     #[test]
     fn build_native_responses_input_rejects_tool_without_call_id() {
-        let messages = vec![
-            ChatMessage::tool(
-                serde_json::json!({
-                    "content": "result without tool_call_id"
-                })
-                .to_string(),
-            ),
-        ];
+        let messages = vec![ChatMessage::tool(
+            serde_json::json!({
+                "content": "result without tool_call_id"
+            })
+            .to_string(),
+        )];
 
         let result = build_native_responses_input(&messages);
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("missing tool_call_id"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("missing tool_call_id")
+        );
     }
 
     #[test]
@@ -2377,13 +2376,15 @@ data: [DONE]
                 serde_json::json!({
                     "content": "I'll check",
                     "tool_calls": [{"id": "c1", "name": "shell", "arguments": "{}"}],
-                }).to_string(),
+                })
+                .to_string(),
             ),
             ChatMessage::tool(
                 serde_json::json!({
                     "tool_call_id": "c1",
                     "content": "result",
-                }).to_string(),
+                })
+                .to_string(),
             ),
         ];
         assert!(extract_previous_response_turn(&messages).unwrap().is_none());
@@ -2398,13 +2399,15 @@ data: [DONE]
                     "content": "checking",
                     "response_id": "resp_xyz",
                     "tool_calls": [{"id": "c1", "name": "file_read", "arguments": "{}"}],
-                }).to_string(),
+                })
+                .to_string(),
             ),
             ChatMessage::tool(
                 serde_json::json!({
                     "tool_call_id": "c1",
                     "content": "file contents",
-                }).to_string(),
+                })
+                .to_string(),
             ),
         ];
 
@@ -2427,13 +2430,15 @@ data: [DONE]
                     "content": "checking",
                     "response_id": "resp_xyz",
                     "tool_calls": [{"id": "c1", "name": "shell", "arguments": "{}"}],
-                }).to_string(),
+                })
+                .to_string(),
             ),
             ChatMessage::tool(
                 serde_json::json!({
                     "tool_call_id": "c1",
                     "content": "output",
-                }).to_string(),
+                })
+                .to_string(),
             ),
         ];
 
@@ -2477,7 +2482,10 @@ data: [DONE]
             "output_text": "direct text",
             "output": [{"type": "message", "content": [{"type": "output_text", "text": "nested"}]}]
         });
-        assert_eq!(extract_ws_response_text(&response).as_deref(), Some("direct text"));
+        assert_eq!(
+            extract_ws_response_text(&response).as_deref(),
+            Some("direct text")
+        );
     }
 
     // ── Keepalive config ───────────────────────────────────────────────

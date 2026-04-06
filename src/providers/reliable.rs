@@ -3019,7 +3019,8 @@ mod tests {
 
     #[test]
     fn ws_json_parse_failure_is_non_retryable() {
-        let err = anyhow::anyhow!("OpenAI Codex websocket JSON parse failed: expected value at line 1");
+        let err =
+            anyhow::anyhow!("OpenAI Codex websocket JSON parse failed: expected value at line 1");
         assert!(is_non_retryable(&err));
     }
 
