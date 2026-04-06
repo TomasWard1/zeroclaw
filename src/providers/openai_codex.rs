@@ -2492,7 +2492,9 @@ data: [DONE]
 
     #[test]
     fn codex_ws_ping_interval_is_reasonable() {
-        assert!(CODEX_WS_PING_INTERVAL_SECS >= 15);
-        assert!(CODEX_WS_PING_INTERVAL_SECS <= 45);
+        // Use const assertions to validate at compile time without triggering
+        // clippy::assertions_on_constants.
+        const _: () = assert!(CODEX_WS_PING_INTERVAL_SECS >= 15);
+        const _: () = assert!(CODEX_WS_PING_INTERVAL_SECS <= 45);
     }
 }
