@@ -130,6 +130,23 @@ pub fn is_non_retryable(err: &anyhow::Error) -> bool {
         return true;
     }
 
+    // WebSocket-specific non-retryable errors: malformed payloads and parse
+    // failures won't self-heal on retry.
+    let ws_non_retryable_hints = [
+        "json parse failed",
+        "invalid utf-8",
+        "tool history payload is missing",
+        "auth profile not found",
+        "account id not found",
+    ];
+
+    if ws_non_retryable_hints
+        .iter()
+        .any(|hint| msg_lower.contains(hint))
+    {
+        return true;
+    }
+
     msg_lower.contains("model")
         && (msg_lower.contains("not found")
             || msg_lower.contains("unknown")
@@ -2978,5 +2995,49 @@ mod tests {
             assert!(take_last_provider_fallback().is_none());
         })
         .await;
+    }
+
+    #[test]
+    fn ws_timeout_is_retryable() {
+        let err = anyhow::anyhow!("OpenAI Codex websocket connect timed out");
+        assert!(!is_non_retryable(&err));
+    }
+
+    #[test]
+    fn ws_auth_profile_missing_is_non_retryable() {
+        let err = anyhow::anyhow!(
+            "OpenAI Codex auth profile not found. Run `zeroclaw auth login --provider openai-codex`."
+        );
+        assert!(is_non_retryable(&err));
+    }
+
+    #[test]
+    fn ws_send_failure_is_retryable() {
+        let err = anyhow::anyhow!("OpenAI Codex websocket send failed: connection reset");
+        assert!(!is_non_retryable(&err));
+    }
+
+    #[test]
+    fn ws_json_parse_failure_is_non_retryable() {
+        let err = anyhow::anyhow!("OpenAI Codex websocket JSON parse failed: expected value at line 1");
+        assert!(is_non_retryable(&err));
+    }
+
+    #[test]
+    fn ws_response_timeout_is_retryable() {
+        let err = anyhow::anyhow!("OpenAI Codex websocket response timed out");
+        assert!(!is_non_retryable(&err));
+    }
+
+    #[test]
+    fn ws_closed_before_completion_is_retryable() {
+        let err = anyhow::anyhow!("OpenAI Codex websocket closed before completion");
+        assert!(!is_non_retryable(&err));
+    }
+
+    #[test]
+    fn ws_tool_history_missing_id_is_non_retryable() {
+        let err = anyhow::anyhow!("OpenAI Codex tool history payload is missing tool_call_id");
+        assert!(is_non_retryable(&err));
     }
 }
