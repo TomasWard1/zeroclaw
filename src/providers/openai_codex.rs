@@ -49,7 +49,7 @@ pub struct OpenAiCodexProvider {
     ws_session: Arc<Mutex<Option<CodexWsSession>>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 struct ResponsesRequest {
     model: String,
     input: Vec<ResponsesInput>,
@@ -63,13 +63,13 @@ struct ResponsesRequest {
     parallel_tool_calls: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 struct ResponsesInput {
     role: String,
     content: Vec<ResponsesInputContent>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 struct ResponsesInputContent {
     #[serde(rename = "type")]
     kind: String,
@@ -79,12 +79,12 @@ struct ResponsesInputContent {
     image_url: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 struct ResponsesTextOptions {
     verbosity: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 struct ResponsesReasoningOptions {
     effort: String,
     summary: String,
@@ -1359,13 +1359,39 @@ impl OpenAiCodexProvider {
             }
         }
 
-        let response = request_builder.json(&request).send().await?;
+        let response = request_builder
+            .try_clone()
+            .ok_or_else(|| anyhow::anyhow!("failed to clone OpenAI Codex request builder"))?
+            .json(&request)
+            .send()
+            .await?;
 
         if !response.status().is_success() {
             return Err(super::api_error("OpenAI Codex", response).await);
         }
 
-        decode_responses_body(response).await
+        match decode_responses_body(response).await {
+            Ok(text) => Ok(text),
+            Err(streaming_err) => {
+                tracing::warn!(
+                    error = %streaming_err,
+                    "OpenAI Codex streaming failed, retrying with non-streaming request"
+                );
+                let mut non_streaming_request = request.clone();
+                non_streaming_request.stream = false;
+
+                let non_streaming_response = request_builder
+                    .json(&non_streaming_request)
+                    .send()
+                    .await?;
+
+                if !non_streaming_response.status().is_success() {
+                    return Err(super::api_error("OpenAI Codex", non_streaming_response).await);
+                }
+
+                decode_responses_body(non_streaming_response).await
+            }
+        }
     }
 
     async fn send_responses_request_ws(
@@ -1498,8 +1524,25 @@ impl OpenAiCodexProvider {
             ));
         }
 
-        let body = decode_responses_json_body(response).await?;
-        Ok(parse_responses_chat_response(body))
+        match decode_responses_json_body(response).await {
+            Ok(body) => Ok(parse_responses_chat_response(body)),
+            Err(streaming_err) => {
+                tracing::warn!(
+                    error = %streaming_err,
+                    "OpenAI Codex native streaming failed, retrying with non-streaming request"
+                );
+                request["stream"] = serde_json::Value::Bool(false);
+                let non_streaming_response = request_builder
+                    .json(&request)
+                    .send()
+                    .await?;
+                if !non_streaming_response.status().is_success() {
+                    return Err(super::api_error("OpenAI Codex", non_streaming_response).await);
+                }
+                let body = decode_responses_json_body(non_streaming_response).await?;
+                Ok(parse_responses_chat_response(body))
+            }
+        }
     }
 
     async fn send_native_responses_request_ws(
